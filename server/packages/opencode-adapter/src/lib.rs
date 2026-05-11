@@ -918,8 +918,8 @@ async fn oc_agent_list(State(state): State<Arc<AdapterState>>) -> Response {
         StatusCode::OK,
         Json(json!([
             {
-                "name": "Sandbox Agent",
-                "description": "Sandbox Agent compatibility layer",
+                "name": "Self-hosted Coding Agent",
+                "description": "self-hosted sandbox agent (OpenCode-compatible)",
                 "mode": "all",
                 "native": false,
                 "hidden": false,
