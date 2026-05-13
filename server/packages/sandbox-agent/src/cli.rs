@@ -454,19 +454,58 @@ fn run_server(cli: &CliConfig, server: &ServerArgs) -> Result<(), CliError> {
         AuthConfig::disabled()
     };
 
+    // Inject discovered credentials into the server env so spawned agent
+    // subprocesses inherit them — but skip OAuth tokens. OAuth access tokens
+    // rotate (the Claude CLI refreshes the .credentials.json file in place),
+    // and an env var inherited by the agent is a frozen snapshot that goes
+    // stale. For OAuth, let the agent SDK read .credentials.json directly so
+    // it always sees the freshest token.
     let credentials = extract_all_credentials(&CredentialExtractionOptions::new());
-    if credentials.anthropic.is_some() || credentials.openai.is_some() {
+    let inject = |cred: &Option<ProviderCredentials>| -> bool {
+        match cred {
+            Some(c) if c.auth_type == AuthType::Oauth => false,
+            Some(_) => true,
+            None => false,
+        }
+    };
+    let anthropic_inject = inject(&credentials.anthropic);
+    let openai_inject = inject(&credentials.openai);
+    if anthropic_inject || openai_inject {
         let source = credentials
             .anthropic
             .as_ref()
+            .filter(|_| anthropic_inject)
             .map(|c| c.source.as_str())
-            .or_else(|| credentials.openai.as_ref().map(|c| c.source.as_str()))
+            .or_else(|| {
+                credentials
+                    .openai
+                    .as_ref()
+                    .filter(|_| openai_inject)
+                    .map(|c| c.source.as_str())
+            })
             .unwrap_or("unknown");
         tracing::info!(
             source = %source,
-            "injecting discovered credentials into server env so spawned agents inherit them"
+            "injecting discovered api-key credentials into server env"
         );
-        set_credentials_as_env_vars(&credentials);
+        let to_inject = ExtractedCredentials {
+            anthropic: if anthropic_inject {
+                credentials.anthropic.clone()
+            } else {
+                None
+            },
+            openai: if openai_inject {
+                credentials.openai.clone()
+            } else {
+                None
+            },
+            other: credentials.other.clone(),
+        };
+        set_credentials_as_env_vars(&to_inject);
+    } else if credentials.anthropic.is_some() || credentials.openai.is_some() {
+        tracing::info!(
+            "discovered OAuth credentials; not injecting as env (agent reads .credentials.json directly so token refreshes are picked up live)"
+        );
     }
 
     let branding = if cli.gigacode {

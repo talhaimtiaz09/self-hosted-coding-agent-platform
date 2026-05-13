@@ -638,8 +638,15 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
         AgentId::Cursor,
     ];
 
-    let has_anthropic = std::env::var("ANTHROPIC_API_KEY").is_ok();
-    let has_openai = std::env::var("OPENAI_API_KEY").is_ok();
+    // Detect credentials from env vars OR the on-disk discovery (OAuth file in
+    // ~/.claude/.credentials.json). We don't always inject OAuth as env var
+    // (the SDK reads the file directly so refreshes are picked up live), so
+    // env-only would miss Max-subscription users.
+    let creds = sandbox_agent_agent_credentials::extract_all_credentials(
+        &sandbox_agent_agent_credentials::CredentialExtractionOptions::new(),
+    );
+    let has_anthropic = creds.anthropic.is_some() || std::env::var("ANTHROPIC_API_KEY").is_ok();
+    let has_openai = creds.openai.is_some() || std::env::var("OPENAI_API_KEY").is_ok();
 
     let mut all_providers = Vec::new();
     let mut defaults = serde_json::Map::new();
@@ -674,13 +681,29 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
                 .and_then(Value::as_str)
                 .unwrap_or("default");
             let name = opt.get("name").and_then(Value::as_str).unwrap_or(id);
+            // Emit both the legacy flat shape (OpenCode v1) AND the v2 SDK
+            // shape (providerID + api + nested capabilities). v2 silently
+            // drops models that don't carry the new fields, leaving the UI
+            // with no models to show for this provider.
             models.insert(
                 id.to_string(),
                 json!({
                     "id": id,
+                    "providerID": agent_str,
                     "name": name,
                     "family": capitalize_first(agent_str),
                     "release_date": "1970-01-01",
+                    "api": { "id": "", "url": "", "npm": "" },
+                    "capabilities": {
+                        "temperature": true,
+                        "reasoning": false,
+                        "attachment": false,
+                        "toolcall": true,
+                        "input":  { "text": true, "audio": false, "image": false, "video": false, "pdf": false },
+                        "output": { "text": true, "audio": false, "image": false, "video": false, "pdf": false },
+                        "interleaved": false,
+                    },
+                    // legacy fields (kept so v1 consumers / our own adapter still parse)
                     "attachment": false,
                     "reasoning": false,
                     "temperature": true,
@@ -700,7 +723,9 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
         all_providers.push(json!({
             "id": agent_str,
             "name": agent_display_name(agent),
+            "source": "config",
             "env": [],
+            "options": {},
             "models": Value::Object(models),
         }));
     }
