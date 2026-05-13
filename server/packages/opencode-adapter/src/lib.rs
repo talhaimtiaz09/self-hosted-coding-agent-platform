@@ -730,6 +730,45 @@ pub fn build_opencode_router(config: OpenCodeAdapterConfig) -> Result<Router, St
         .route("/formatter", get(oc_formatter_status))
         .route("/experimental/resource", get(oc_experimental_resource))
         .route("/skill", get(oc_skill_list))
+        // ---- opencode 1.14.x compatibility stubs ----
+        .route("/file", get(oc_file_get))
+        .route("/file/content", get(oc_file_content))
+        .route("/file/status", get(oc_file_status))
+        .route("/find", get(oc_find))
+        .route("/find/file", get(oc_find_file))
+        .route("/find/symbol", get(oc_find_symbol))
+        .route("/experimental/console", get(oc_experimental_console))
+        .route(
+            "/experimental/console/orgs",
+            get(oc_experimental_console_orgs),
+        )
+        .route(
+            "/experimental/console/switch",
+            post(oc_experimental_console_switch),
+        )
+        .route("/experimental/session", get(oc_experimental_session))
+        .route("/experimental/tool", get(oc_experimental_tool))
+        .route("/experimental/tool/ids", get(oc_experimental_tool_ids))
+        .route("/experimental/workspace", get(oc_experimental_workspace))
+        .route(
+            "/experimental/workspace/adapter",
+            get(oc_experimental_workspace_adapter),
+        )
+        .route(
+            "/experimental/workspace/status",
+            get(oc_experimental_workspace_status),
+        )
+        .route(
+            "/experimental/worktree",
+            axum::routing::delete(oc_experimental_worktree_delete),
+        )
+        .route(
+            "/experimental/worktree/reset",
+            post(oc_experimental_worktree_reset),
+        )
+        .route("/global/upgrade", post(oc_global_upgrade))
+        .route("/log", post(oc_log))
+        .route("/project/git/init", post(oc_project_git_init))
         .route("/tui/control/next", get(oc_tui_next))
         .route("/tui/control/response", post(oc_tui_response))
         .route("/tui/append-prompt", post(oc_tui_append_prompt))
@@ -1278,6 +1317,125 @@ async fn oc_experimental_resource(State(state): State<Arc<AdapterState>>) -> Res
 
 async fn oc_skill_list() -> Response {
     (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Stubs for endpoints the opencode 1.14.x web/TUI probes on connect. Each
+// returns a sensible empty-but-well-formed response so the UI's "Add server"
+// health-check sweep doesn't error out. None of these expose real behavior;
+// they exist purely so the UI accepts the sandbox as a valid OpenCode server.
+// ---------------------------------------------------------------------------
+
+async fn oc_file_get() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({"path": "", "type": "file", "size": 0})),
+    )
+        .into_response()
+}
+
+async fn oc_file_content() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({"path": "", "content": "", "encoding": "utf-8"})),
+    )
+        .into_response()
+}
+
+async fn oc_file_status() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_find() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_find_file() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_find_symbol() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_experimental_console() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({
+            "consoleManagedProviders": [],
+            "switchableOrgCount": 0,
+        })),
+    )
+        .into_response()
+}
+
+async fn oc_experimental_console_orgs() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_experimental_console_switch() -> Response {
+    bool_ok(true).into_response()
+}
+
+async fn oc_experimental_session() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_experimental_tool() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_experimental_tool_ids() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_experimental_workspace() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+
+async fn oc_experimental_workspace_adapter() -> Response {
+    // The UI uses adapter info to decide which experimental features to show.
+    // Reporting "none" / minimal feature set is the safest default.
+    (
+        StatusCode::OK,
+        Json(json!({"id": "sandbox", "name": "sandbox", "features": []})),
+    )
+        .into_response()
+}
+
+async fn oc_experimental_workspace_status() -> Response {
+    (
+        StatusCode::OK,
+        Json(json!({"workspaces": [], "active": null})),
+    )
+        .into_response()
+}
+
+async fn oc_experimental_worktree_delete() -> Response {
+    bool_ok(true).into_response()
+}
+
+async fn oc_experimental_worktree_reset() -> Response {
+    bool_ok(true).into_response()
+}
+
+async fn oc_global_upgrade() -> Response {
+    // The sandbox doesn't self-upgrade; tell the UI there's nothing to do.
+    (
+        StatusCode::OK,
+        Json(json!({"upgraded": false, "current": env!("CARGO_PKG_VERSION")})),
+    )
+        .into_response()
+}
+
+async fn oc_log() -> Response {
+    // Sink for client-side log shipping; quietly accept.
+    bool_ok(true).into_response()
+}
+
+async fn oc_project_git_init() -> Response {
+    // The sandbox doesn't own client worktrees; pretend git init succeeded.
+    bool_ok(true).into_response()
 }
 
 async fn oc_tui_next(State(state): State<Arc<AdapterState>>, headers: HeaderMap) -> Response {
