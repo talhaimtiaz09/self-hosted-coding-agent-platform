@@ -144,10 +144,19 @@ RUN apt-get update && apt-get install -y \
     git && \
     rm -rf /var/lib/apt/lists/*
 
+# ttyd: tiny web-terminal used by the /admin/ login UI to expose `claude` in a browser.
+RUN curl -fsSL -o /usr/local/bin/ttyd \
+        https://github.com/tsl0922/ttyd/releases/latest/download/ttyd.x86_64 && \
+    chmod +x /usr/local/bin/ttyd
+
 COPY --from=builder /sandbox-agent /usr/local/bin/sandbox-agent
 RUN chmod +x /usr/local/bin/sandbox-agent
 
-RUN useradd -m -s /bin/bash sandbox
+# node:22 already has `node` as UID 1000. Reclaim 1000 for `sandbox` so the
+# container UID matches the host deploy user, avoiding bind-mount permission
+# issues on /data.
+RUN userdel -r node 2>/dev/null || true && \
+    useradd -m -s /bin/bash -u 1000 sandbox
 USER sandbox
 WORKDIR /home/sandbox
 
