@@ -141,7 +141,18 @@ RUN apt-get update && apt-get install -y \
     bash \
     ca-certificates \
     curl \
-    git && \
+    git \
+    # Common CLI tools the user might reach for from the in-browser terminal.
+    # Kept small (no full vim, no build-essential) to keep the image lean.
+    nano \
+    vim-tiny \
+    less \
+    procps \
+    htop \
+    jq \
+    tree \
+    ripgrep \
+    unzip && \
     rm -rf /var/lib/apt/lists/*
 
 # ttyd: tiny web-terminal used by the /admin/ login UI to expose `claude` in a browser.
