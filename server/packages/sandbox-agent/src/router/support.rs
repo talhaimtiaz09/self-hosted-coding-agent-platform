@@ -692,7 +692,11 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
                     "providerID": agent_str,
                     "name": name,
                     "family": capitalize_first(agent_str),
-                    "release_date": "1970-01-01",
+                    // Empty release_date so the OpenCode UI's model picker
+                    // doesn't filter us out as "stale" — any valid ISO date
+                    // older than 6 months gets hidden by default; an
+                    // unparseable value short-circuits that visibility filter.
+                    "release_date": "",
                     "api": { "id": "", "url": "", "npm": "" },
                     "capabilities": {
                         "temperature": true,

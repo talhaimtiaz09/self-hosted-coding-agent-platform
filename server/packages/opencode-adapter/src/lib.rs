@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
@@ -163,12 +164,190 @@ struct AcpPendingRequest {
     /// The JSON-RPC `id` from the ACP agent request (permission or question).
     jsonrpc_id: Value,
     kind: AcpPendingKind,
+    /// For `Permission`: `(PermissionOptionKind, optionId)` pairs taken from
+    /// the original `session/request_permission` `options` array. The reply
+    /// must echo back one of these `optionId`s — claude-agent-acp ignores
+    /// responses that don't reference a known option.
+    permission_options: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
 enum AcpPendingKind {
     Permission,
     Question,
+}
+
+/// Tracks what we sent on `tool_call` so the matching `tool_call_update`
+/// (which often only carries the status + output) can emit a complete
+/// OpenCode `ToolStateCompleted` payload. The SDK schema requires `input`,
+/// `title`, `metadata`, and both `time.start` and `time.end` — without
+/// them the UI rejects the update and the part stays stuck in `running`.
+#[derive(Clone)]
+struct ToolCallMeta {
+    /// Canonical lowercase tool name (e.g. "write", "edit", "read", "bash")
+    /// — what `ToolPart.tool` must be for OpenCode's tool renderers to fire
+    /// (the UI keys on this value to pick the rich chip layout). Without
+    /// this the chat shows a generic "Called X" fallback.
+    canonical_name: String,
+    title: String,
+    input: Value,
+    start_ms: i64,
+}
+
+/// Best-effort extraction of a file path from a tool's input args. Claude's
+/// write/edit tools all stash the target path under one of a handful of
+/// well-known keys; trying each lets us emit `file.watcher.updated` events
+/// without hard-coding the tool name list.
+fn file_path_from_tool_input(input: &Value) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "file_path",
+        "filePath",
+        "path",
+        "filepath",
+        "notebook_path",
+        "notebookPath",
+    ];
+    let obj = input.as_object()?;
+    for k in KEYS {
+        if let Some(s) = obj.get(*k).and_then(Value::as_str) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Map an ACP tool_call onto OpenCode's lowercase canonical tool name —
+/// the value the UI keys on to pick a rich renderer (`write`, `edit`,
+/// `read`, `bash`, `grep`, `glob`, `webfetch`, `websearch`, `task`,
+/// `todowrite`, `skill`). Anything that falls through to `"other"` renders
+/// as a vague "Called other" chip.
+///
+/// claude-agent-acp stashes the original Claude tool name under
+/// `_meta.claudeCode.toolName` — that's the authoritative source, so we
+/// prefer it. We fall through to title-first-word and `kind` heuristics
+/// only when `_meta` is absent (e.g. a non-Claude ACP agent).
+fn canonical_tool_name(
+    title: &str,
+    kind: Option<&str>,
+    input: &Value,
+    meta: Option<&Value>,
+) -> String {
+    // 0) Authoritative: claude-agent-acp's _meta.claudeCode.toolName carries
+    //    the exact Claude tool name ("Write", "Edit", "Read", "Bash",
+    //    "TodoWrite", …). Just lowercase it and we're done.
+    if let Some(name) = meta
+        .and_then(|m| m.pointer("/claudeCode/toolName"))
+        .and_then(Value::as_str)
+    {
+        return name.to_ascii_lowercase();
+    }
+    // 1) Sniff distinctive input keys — robust when _meta is absent.
+    if let Some(obj) = input.as_object() {
+        if obj.contains_key("todos") {
+            return "todowrite".into();
+        }
+        if obj.contains_key("file_path") {
+            if obj.contains_key("content")
+                && !obj.contains_key("old_string")
+                && !obj.contains_key("new_string")
+            {
+                return "write".into();
+            }
+            if obj.contains_key("old_string") || obj.contains_key("new_string") {
+                return "edit".into();
+            }
+            if obj.contains_key("offset") || obj.contains_key("limit") {
+                return "read".into();
+            }
+        }
+        if obj.contains_key("edits") {
+            return "multiedit".into();
+        }
+        if obj.contains_key("url") {
+            return "webfetch".into();
+        }
+        if obj.contains_key("pattern") && obj.contains_key("path") {
+            return "glob".into();
+        }
+        if obj.contains_key("pattern") {
+            return "grep".into();
+        }
+        if obj.contains_key("query") && !obj.contains_key("pattern") {
+            return "websearch".into();
+        }
+        if obj.contains_key("command") {
+            return "bash".into();
+        }
+        if obj.contains_key("description") && obj.contains_key("prompt") {
+            return "task".into();
+        }
+        if obj.contains_key("skill_id") || obj.contains_key("skillId") {
+            return "skill".into();
+        }
+    }
+
+    // 2) Match the title's first word (claude-agent-acp prefixes most titles
+    //    with the tool name, e.g. "Write temp2.txt").
+    const KNOWN: &[&str] = &[
+        "bash",
+        "glob",
+        "grep",
+        "read",
+        "write",
+        "edit",
+        "multiedit",
+        "webfetch",
+        "websearch",
+        "task",
+        "todowrite",
+        "skill",
+        "patch",
+        "delete",
+        "move",
+    ];
+    let first = title
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('`')
+        .to_ascii_lowercase();
+    if KNOWN.contains(&first.as_str()) {
+        return first;
+    }
+    match first.as_str() {
+        "fetch" => return "webfetch".into(),
+        "search" => return "websearch".into(),
+        "find" => return "glob".into(),
+        "writing" => return "write".into(),
+        "reading" => return "read".into(),
+        "editing" => return "edit".into(),
+        "running" | "executing" | "terminal" => return "bash".into(),
+        _ => {}
+    }
+
+    // 3) Last resort: map ACP `kind` to its closest canonical tool.
+    match kind {
+        Some("execute") => "bash".into(),
+        Some("read") => "read".into(),
+        Some("edit") => "edit".into(),
+        Some("delete") => "delete".into(),
+        Some("move") => "move".into(),
+        Some("search") => "grep".into(),
+        Some("fetch") => "webfetch".into(),
+        Some("think") => "task".into(),
+        _ => "other".into(),
+    }
+}
+
+/// Whether a tool's canonical name implies it modifies a file on disk. Used
+/// to gate `file.watcher.updated` emission so we don't fire on plain reads.
+fn tool_modifies_file(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "write" | "edit" | "multiedit" | "patch" | "delete" | "move"
+    )
 }
 
 struct AdapterState {
@@ -769,6 +948,20 @@ pub fn build_opencode_router(config: OpenCodeAdapterConfig) -> Result<Router, St
         .route("/global/upgrade", post(oc_global_upgrade))
         .route("/log", post(oc_log))
         .route("/project/git/init", post(oc_project_git_init))
+        // ---- /pty (terminal) — feature disabled but stubs accepted ----
+        .route("/pty", get(oc_pty_list).post(oc_pty_create))
+        .route("/pty/shells", get(oc_pty_shells))
+        .route(
+            "/pty/:ptyID",
+            get(oc_pty_get_disabled)
+                .put(oc_pty_get_disabled)
+                .delete(oc_pty_get_disabled),
+        )
+        // connect-token returns a fake token; connect WS accepts the upgrade
+        // and immediately closes. Together this gives the UI a clean
+        // open→close lifecycle instead of a 404-retry loop.
+        .route("/pty/:ptyID/connect-token", post(oc_pty_connect_token))
+        .route("/pty/:ptyID/connect", get(oc_pty_connect_ws))
         .route("/tui/control/next", get(oc_tui_next))
         .route("/tui/control/response", post(oc_tui_response))
         .route("/tui/append-prompt", post(oc_tui_append_prompt))
@@ -953,6 +1146,32 @@ async fn oc_agent_list(State(state): State<Arc<AdapterState>>) -> Response {
     if let Err(err) = state.ensure_initialized().await {
         return internal_error(err);
     }
+    // Pin the agent's default model to whatever provider has credentials, so
+    // the UI's model picker preselects something usable instead of alphabetical
+    // first (which is mock). Honour OPENCODE_COMPAT_DEFAULT_AGENT override.
+    let (default_provider, default_model) = {
+        let forced = std::env::var("OPENCODE_COMPAT_DEFAULT_AGENT")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let resolved = forced.unwrap_or_else(|| {
+            let creds = sandbox_agent_agent_credentials::extract_all_credentials(
+                &sandbox_agent_agent_credentials::CredentialExtractionOptions::new(),
+            );
+            if creds.anthropic.is_some() {
+                "claude".to_string()
+            } else if creds.openai.is_some() {
+                "codex".to_string()
+            } else {
+                "mock".to_string()
+            }
+        });
+        match resolved.as_str() {
+            "claude" => ("claude", "default"),
+            "codex" => ("codex", "gpt-5"),
+            "amp" => ("amp", "smart"),
+            _ => ("mock", "mock"),
+        }
+    };
     (
         StatusCode::OK,
         Json(json!([
@@ -964,6 +1183,10 @@ async fn oc_agent_list(State(state): State<Arc<AdapterState>>) -> Response {
                 "hidden": false,
                 "permission": [],
                 "options": {},
+                "model": {
+                    "providerID": default_provider,
+                    "modelID": default_model,
+                },
             }
         ])),
     )
@@ -1113,6 +1336,20 @@ async fn oc_global_event(
 
     let state_for_lookup = state.clone();
     let resolve_event_directory = move |payload: &Value, fallback: &str| -> String {
+        // Prefer a directory the producer already resolved and stamped
+        // into the event. This avoids a try_lock race during heavy SSE
+        // traffic where the projection lock could be momentarily held
+        // elsewhere, causing file events to wrap with the fallback
+        // (SSE-connection) directory instead of the session's, which the
+        // UI's child-store then drops.
+        if let Some(d) = payload
+            .pointer("/properties/directory")
+            .and_then(Value::as_str)
+        {
+            if !d.is_empty() {
+                return d.to_string();
+            }
+        }
         let session_id = payload
             .pointer("/properties/sessionID")
             .or_else(|| payload.pointer("/properties/info/sessionID"))
@@ -1326,32 +1563,370 @@ async fn oc_skill_list() -> Response {
 // they exist purely so the UI accepts the sandbox as a valid OpenCode server.
 // ---------------------------------------------------------------------------
 
-async fn oc_file_get() -> Response {
-    (
-        StatusCode::OK,
-        Json(json!({"path": "", "type": "file", "size": 0})),
-    )
-        .into_response()
+// GET /file?path=...&directory=... — returns Array<FileNode>. Lists the
+// container-visible directory at `directory + path` so the OpenCode UI's
+// sidebar directory picker can navigate the filesystem (e.g. show subdirs
+// of /data/projects/).
+#[derive(Deserialize)]
+struct FileListQuery {
+    directory: Option<String>,
+    path: Option<String>,
+    // The v2 SDK also sends `workspace` etc; we ignore.
+    #[serde(flatten)]
+    _other: HashMap<String, Value>,
 }
 
-async fn oc_file_content() -> Response {
-    (
-        StatusCode::OK,
-        Json(json!({"path": "", "content": "", "encoding": "utf-8"})),
-    )
-        .into_response()
+async fn oc_file_get(Query(q): Query<FileListQuery>) -> Response {
+    let dir = q.directory.unwrap_or_default();
+    let rel = q.path.unwrap_or_default();
+    let target = if rel.is_empty() {
+        dir.clone()
+    } else {
+        format!(
+            "{}/{}",
+            dir.trim_end_matches('/'),
+            rel.trim_start_matches('/')
+        )
+    };
+
+    let mut entries = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&target) {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            // Skip hidden entries — file pickers usually omit them.
+            if name.starts_with('.') {
+                continue;
+            }
+            let abs = entry.path().to_string_lossy().to_string();
+            let rel_path = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", rel.trim_end_matches('/'), name)
+            };
+            entries.push(json!({
+                "name": name,
+                "path": rel_path,
+                "absolute": abs,
+                "type": if ft.is_dir() { "directory" } else { "file" },
+                "ignored": false,
+            }));
+        }
+    }
+    // Sort for deterministic ordering: dirs first, then alphabetically.
+    entries.sort_by(|a, b| {
+        let at = a.get("type").and_then(Value::as_str).unwrap_or("");
+        let bt = b.get("type").and_then(Value::as_str).unwrap_or("");
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        match (at, bt) {
+            ("directory", t) if t != "directory" => std::cmp::Ordering::Less,
+            (t, "directory") if t != "directory" => std::cmp::Ordering::Greater,
+            _ => an.cmp(bn),
+        }
+    });
+    (StatusCode::OK, Json(Value::Array(entries))).into_response()
+}
+
+// GET /file/content?directory=...&path=...
+// FileContent shape: { type: "text" | "binary", content: "..." }
+// Reads the file at `directory + path` from the container's filesystem.
+#[derive(Deserialize)]
+struct FileContentQuery {
+    directory: Option<String>,
+    path: Option<String>,
+    #[serde(flatten)]
+    _other: HashMap<String, Value>,
+}
+
+async fn oc_file_content(Query(q): Query<FileContentQuery>) -> Response {
+    use std::path::PathBuf;
+
+    let dir = q.directory.unwrap_or_default();
+    let rel = q.path.unwrap_or_default();
+    if dir.is_empty() && rel.is_empty() {
+        return (StatusCode::OK, Json(json!({"type": "text", "content": ""}))).into_response();
+    }
+    let target: PathBuf = if rel.is_empty() {
+        PathBuf::from(dir)
+    } else if rel.starts_with('/') {
+        PathBuf::from(&rel)
+    } else {
+        PathBuf::from(format!(
+            "{}/{}",
+            dir.trim_end_matches('/'),
+            rel.trim_start_matches('/')
+        ))
+    };
+
+    // Cap large files to keep responses bounded. The UI shouldn't try to
+    // display gigantic files anyway.
+    const MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MB
+
+    let bytes = match std::fs::read(&target) {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "type": "text",
+                    "content": format!("(unable to read file: {})", err),
+                })),
+            )
+                .into_response();
+        }
+    };
+    let truncated = bytes.len() > MAX_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_BYTES]
+    } else {
+        &bytes[..]
+    };
+
+    // Detect binary by trying UTF-8 + scanning for NUL bytes.
+    let has_nul = slice.contains(&0u8);
+    let body = if has_nul {
+        json!({
+            "type": "binary",
+            "content": base64_encode(slice),
+        })
+    } else {
+        match std::str::from_utf8(slice) {
+            Ok(s) => json!({
+                "type": "text",
+                "content": if truncated { format!("{s}\n\n[truncated]") } else { s.to_string() },
+            }),
+            Err(_) => json!({
+                "type": "binary",
+                "content": base64_encode(slice),
+            }),
+        }
+    };
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+// Minimal base64 encoder (RFC 4648), no external dep.
+fn base64_encode(input: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(CHARS[((n >> 18) & 63) as usize] as char);
+        out.push(CHARS[((n >> 12) & 63) as usize] as char);
+        out.push(CHARS[((n >> 6) & 63) as usize] as char);
+        out.push(CHARS[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(CHARS[((n >> 18) & 63) as usize] as char);
+        out.push(CHARS[((n >> 12) & 63) as usize] as char);
+        out.push_str("==");
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(CHARS[((n >> 18) & 63) as usize] as char);
+        out.push(CHARS[((n >> 12) & 63) as usize] as char);
+        out.push(CHARS[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 async fn oc_file_status() -> Response {
     (StatusCode::OK, Json(json!([]))).into_response()
 }
 
+// ---- /pty (terminal) stubs ----
+// A real PTY would need a docker-exec-over-WebSocket bridge; out of scope.
+// Return the list endpoints as empty arrays and POST /pty with a structured
+// 400 so the UI shows "Terminal not available" instead of "Not found".
+async fn oc_pty_list() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+async fn oc_pty_shells() -> Response {
+    (StatusCode::OK, Json(json!([]))).into_response()
+}
+async fn oc_pty_create() -> Response {
+    // Return a well-formed Pty in the "exited" state so the UI accepts the
+    // creation (no error toast) but doesn't try to attach to a real backend.
+    // A 400 here triggers the UI's "Failed to create terminal" toast which
+    // fires on session open and on every plus-button click.
+    let now = now_ms();
+    let id = format!("pty_disabled_{now}");
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": id,
+            "title": "Terminal (not available on sandbox)",
+            "command": "true",
+            "args": [],
+            "cwd": "/",
+            "status": "exited",
+            "pid": 0,
+        })),
+    )
+        .into_response()
+}
+
+async fn oc_pty_get_disabled() -> Response {
+    // For a fake pty id we created above, report "exited" so any UI poll
+    // doesn't repeatedly hammer with errors.
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": "pty_disabled",
+            "title": "Terminal (not available on sandbox)",
+            "command": "true",
+            "args": [],
+            "cwd": "/",
+            "status": "exited",
+            "pid": 0,
+        })),
+    )
+        .into_response()
+}
+
+async fn oc_pty_unsupported() -> Response {
+    // For real-flow endpoints (connect-token, connect WS), still NotFound:
+    // the UI shows a transient connection issue but doesn't surface a creation
+    // error. After oc_pty_create returns exited, the UI usually doesn't even
+    // try to connect.
+    not_found("Terminal (pty) feature is not enabled on this sandbox.")
+}
+
+async fn oc_pty_connect_token() -> Response {
+    // Return a fake token so the UI proceeds to open the WS (where we'll
+    // accept the upgrade and immediately close, stopping the retry loop).
+    (
+        StatusCode::OK,
+        Json(json!({"token": "disabled", "expiresAt": now_ms() + 60_000})),
+    )
+        .into_response()
+}
+
+async fn oc_pty_connect_ws(ws: WebSocketUpgrade) -> Response {
+    // Accept the upgrade, then immediately send a courtesy close. The UI
+    // sees a clean open→close lifecycle (instead of "404 endpoint not
+    // found" or a hanging socket) and stops retrying.
+    ws.on_upgrade(|mut socket: WebSocket| async move {
+        let _ = socket
+            .send(axum::extract::ws::Message::Close(Some(
+                axum::extract::ws::CloseFrame {
+                    code: axum::extract::ws::close_code::NORMAL,
+                    reason: "terminal feature not enabled on this sandbox".into(),
+                },
+            )))
+            .await;
+        let _ = socket.close().await;
+    })
+}
+
 async fn oc_find() -> Response {
     (StatusCode::OK, Json(json!([]))).into_response()
 }
 
-async fn oc_find_file() -> Response {
-    (StatusCode::OK, Json(json!([]))).into_response()
+#[derive(Deserialize)]
+struct FindFileQuery {
+    directory: Option<String>,
+    query: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>, // "file" | "directory"
+    limit: Option<usize>,
+    #[serde(flatten)]
+    _other: HashMap<String, Value>,
+}
+
+// GET /find/file?directory=...&query=...&type=directory&limit=50
+// Returns Array<string> of paths RELATIVE to `directory`. The UI's sidebar
+// directory picker queries this when the search box is empty (lists ALL
+// subdirectories) and when typing (filters by substring).
+async fn oc_find_file(Query(q): Query<FindFileQuery>) -> Response {
+    let dir = q.directory.unwrap_or_default();
+    let query = q.query.unwrap_or_default().to_lowercase();
+    let want_dir = q
+        .kind
+        .as_deref()
+        .map(|k| k.eq_ignore_ascii_case("directory"))
+        .unwrap_or(false);
+    let limit = q.limit.unwrap_or(50).min(500);
+
+    if dir.is_empty() {
+        return (StatusCode::OK, Json(json!([]))).into_response();
+    }
+
+    let mut results = Vec::new();
+    // Walk up to depth 4 to keep latency bounded.
+    fn walk(
+        base: &str,
+        cur_rel: &str,
+        depth: usize,
+        max_depth: usize,
+        query: &str,
+        want_dir: bool,
+        out: &mut Vec<String>,
+        limit: usize,
+    ) {
+        if out.len() >= limit || depth > max_depth {
+            return;
+        }
+        let absolute = if cur_rel.is_empty() {
+            base.to_string()
+        } else {
+            format!("{}/{}", base.trim_end_matches('/'), cur_rel)
+        };
+        let Ok(rd) = std::fs::read_dir(&absolute) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if out.len() >= limit {
+                return;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            // Skip well-known noise.
+            if matches!(
+                name.as_str(),
+                "node_modules" | "target" | ".git" | "dist" | "build" | ".cache" | ".next"
+            ) {
+                continue;
+            }
+            let rel = if cur_rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{}/{}", cur_rel, name)
+            };
+            let matches_query = query.is_empty() || name.to_lowercase().contains(query);
+            let matches_type = if want_dir { ft.is_dir() } else { !ft.is_dir() };
+            if matches_query && matches_type {
+                out.push(rel.clone());
+            }
+            if ft.is_dir() {
+                walk(
+                    base,
+                    &rel,
+                    depth + 1,
+                    max_depth,
+                    query,
+                    want_dir,
+                    out,
+                    limit,
+                );
+            }
+        }
+    }
+    walk(&dir, "", 0, 4, &query, want_dir, &mut results, limit);
+    (
+        StatusCode::OK,
+        Json(Value::Array(
+            results.into_iter().map(Value::String).collect(),
+        )),
+    )
+        .into_response()
 }
 
 async fn oc_find_symbol() -> Response {
@@ -1684,25 +2259,49 @@ async fn oc_project_list(
     let current_directory = resolve_directory(&headers, query.directory.as_ref());
     let now = now_ms();
 
-    let mut directories: Vec<String> = {
-        let projection = state.projection.lock().await;
-        let mut seen = HashSet::new();
-        let mut dirs = Vec::new();
-        for session in projection.sessions.values() {
-            let dir = session.meta.directory.clone();
-            if dir.is_empty() {
-                continue;
-            }
-            if seen.insert(dir.clone()) {
-                dirs.push(dir);
-            }
+    let mut directories: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |dirs: &mut Vec<String>, seen: &mut HashSet<String>, d: String| {
+        if d.is_empty() {
+            return;
         }
-        dirs
+        if seen.insert(d.clone()) {
+            dirs.push(d);
+        }
     };
 
-    if !directories.iter().any(|d| d == &current_directory) {
-        directories.push(current_directory);
+    // 1) Directories from existing sessions.
+    {
+        let projection = state.projection.lock().await;
+        for session in projection.sessions.values() {
+            push(&mut directories, &mut seen, session.meta.directory.clone());
+        }
     }
+
+    // 2) Subdirectories under the project bind-mount (default /data/projects).
+    //    This lets a user drop a fresh checkout into that dir and have it
+    //    show up in the UI's project picker without first creating a session.
+    let projects_root = std::env::var("OPENCODE_COMPAT_PROJECTS_DIR")
+        .unwrap_or_else(|_| "/data/projects".to_string());
+    if let Ok(entries) = std::fs::read_dir(&projects_root) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with('.') {
+                    continue;
+                }
+            }
+            if let Some(path) = entry.path().to_str() {
+                push(&mut directories, &mut seen, path.to_string());
+            }
+        }
+    }
+
+    // 3) Current request's directory (so the picker always offers it).
+    push(&mut directories, &mut seen, current_directory);
 
     let mut projects = Vec::with_capacity(directories.len());
     for dir in directories {
@@ -1776,7 +2375,27 @@ async fn oc_session_create(
     let now = now_ms();
     let directory = resolve_directory(&headers, query.directory.as_ref());
 
-    let default_agent = "mock";
+    // Pick a sensible default agent based on what credentials are available
+    // on the sandbox. Mock is only useful for the very first smoke test; once
+    // the user has logged in to Claude, every new session should default to
+    // claude so the model picker doesn't say "ask for api key" out of the box.
+    // Override via env: OPENCODE_COMPAT_DEFAULT_AGENT=claude|codex|mock.
+    let default_agent = std::env::var("OPENCODE_COMPAT_DEFAULT_AGENT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            let creds = sandbox_agent_agent_credentials::extract_all_credentials(
+                &sandbox_agent_agent_credentials::CredentialExtractionOptions::new(),
+            );
+            if creds.anthropic.is_some() {
+                "claude".to_string()
+            } else if creds.openai.is_some() {
+                "codex".to_string()
+            } else {
+                "mock".to_string()
+            }
+        });
+    let default_agent = default_agent.as_str();
     let connection_id = state.current_connection_for_agent(default_agent).await;
     let meta = SessionMeta {
         id: id.clone(),
@@ -2505,6 +3124,55 @@ async fn oc_session_prompt(
                     .lock()
                     .await
                     .insert(server_id.clone(), acp_session_id);
+            }
+
+            // 3.5) Sync the chosen model into the ACP session via
+            //      session/set_model. claude-agent-acp resolves aliases like
+            //      "haiku"/"opus"/"sonnet" to canonical model IDs internally.
+            //      Without this, the agent ignores our model selection and
+            //      falls back to its built-in default (e.g. Opus 4.7).
+            let acp_session_id_for_model = state
+                .acp_initialized
+                .lock()
+                .await
+                .get(&server_id)
+                .cloned()
+                .unwrap_or_default();
+            if !acp_session_id_for_model.is_empty() && !meta.model_id.is_empty() {
+                let set_model_id = state.next_id("oc_rpc_");
+                let set_model_payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": set_model_id,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": acp_session_id_for_model,
+                        "modelId": meta.model_id,
+                    }
+                });
+                match dispatch.post(&server_id, None, set_model_payload).await {
+                    Ok(AcpDispatchResult::Response(ref resp)) => {
+                        if let Some(err) = resp.get("error") {
+                            // Method might not be supported on older agents.
+                            // Don't fail the prompt; log and continue.
+                            tracing::warn!(
+                                server_id = %server_id,
+                                model = %meta.model_id,
+                                error = %err,
+                                "session/set_model returned error; continuing with agent's default model"
+                            );
+                        } else {
+                            tracing::info!(
+                                server_id = %server_id,
+                                model = %meta.model_id,
+                                "session/set_model succeeded"
+                            );
+                        }
+                    }
+                    Ok(AcpDispatchResult::Accepted) => {}
+                    Err(err) => {
+                        tracing::warn!(?err, "session/set_model dispatch failed; continuing");
+                    }
+                }
             }
 
             // 4) Send session/prompt
@@ -3255,20 +3923,43 @@ async fn resolve_permission_inner(
                     .map(|s| s.meta.agent_session_id.clone())
             };
             if let Some(server_id) = agent_session_id {
-                let option_kind = match reply {
-                    "always" => "allow_always",
-                    "reject" | "deny" => "reject_once",
-                    _ => "allow_once",
+                // Map the UI reply ("once" / "always" / "reject") to one of
+                // the ACP `PermissionOptionKind` values, then resolve that
+                // back to the `optionId` the agent generated for this
+                // specific request. Fall back to less-preferred kinds if
+                // the agent didn't offer the ideal one (e.g. `allow_once`
+                // when `allow_always` was requested but not available).
+                let preferred: &[&str] = match reply {
+                    "always" => &["allow_always", "allow_once"],
+                    "reject" | "deny" => &["reject_once", "reject_always"],
+                    _ => &["allow_once", "allow_always"],
+                };
+                let option_id = preferred.iter().find_map(|want| {
+                    pending
+                        .permission_options
+                        .iter()
+                        .find(|(kind, _)| kind == *want)
+                        .map(|(_, id)| id.clone())
+                });
+                let result = match option_id {
+                    Some(id) => json!({
+                        "outcome": { "outcome": "selected", "optionId": id }
+                    }),
+                    None => {
+                        // No matching option — fall back to a cancelled
+                        // outcome so the agent doesn't hang waiting.
+                        warn!(
+                            reply = %reply,
+                            options = ?pending.permission_options,
+                            "no matching permission option; sending cancelled"
+                        );
+                        json!({ "outcome": { "outcome": "cancelled" } })
+                    }
                 };
                 let response = json!({
                     "jsonrpc": "2.0",
                     "id": pending.jsonrpc_id,
-                    "result": {
-                        "outcome": "selected",
-                        "selectedOption": {
-                            "kind": option_kind
-                        }
-                    }
+                    "result": result,
                 });
                 if let Err(err) = dispatch.post(&server_id, None, response).await {
                     warn!(?err, "failed to forward permission response to ACP agent");
@@ -3591,7 +4282,7 @@ fn model_entry(
         "id": id,
         "name": name,
         "family": family,
-        "release_date": "1970-01-01",
+        "release_date": "",
         "attachment": attachment,
         "reasoning": reasoning,
         "temperature": temperature,
@@ -4005,6 +4696,11 @@ async fn acp_sse_translation_task(
     // Accumulated text for the current streaming text part.
     let mut text_accum = String::new();
     let mut text_part_id: Option<String> = None;
+    // call_id -> meta captured at `tool_call`, replayed on `tool_call_update`
+    // so the completed/error state has every field the OpenCode SDK requires
+    // (input, title, time.start). Without these the UI ignores the update
+    // and the tool keeps spinning forever.
+    let mut tool_calls: HashMap<String, ToolCallMeta> = HashMap::new();
 
     while let Some(payload) = stream.next().await {
         // Determine whether this is a notification (no `id`) or a response.
@@ -4049,6 +4745,7 @@ async fn acp_sse_translation_task(
                     &mut part_counter,
                     &mut text_accum,
                     &mut text_part_id,
+                    &mut tool_calls,
                     &directory,
                     &agent,
                     &provider_id,
@@ -4062,6 +4759,25 @@ async fn acp_sse_translation_task(
             Some("session/request_permission") => {
                 let request_id = state.next_id("perm_");
                 let params = payload.get("params").cloned().unwrap_or(json!({}));
+
+                // Pull the ACP options array so we can echo the matching
+                // `optionId` back on reply. claude-agent-acp generates fresh
+                // option IDs per request and rejects responses that don't
+                // reference one of them.
+                let permission_options: Vec<(String, String)> = params
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|opt| {
+                                let kind = opt.get("kind").and_then(Value::as_str)?;
+                                let id = opt.get("optionId").and_then(Value::as_str)?;
+                                Some((kind.to_string(), id.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 let permission_request = json!({
                     "id": request_id,
                     "sessionID": session_id,
@@ -4079,6 +4795,7 @@ async fn acp_sse_translation_task(
                             opencode_session_id: session_id.clone(),
                             jsonrpc_id: jrpc_id,
                             kind: AcpPendingKind::Permission,
+                            permission_options,
                         },
                     );
                 }
@@ -4112,6 +4829,7 @@ async fn acp_sse_translation_task(
                             opencode_session_id: session_id.clone(),
                             jsonrpc_id: jrpc_id,
                             kind: AcpPendingKind::Question,
+                            permission_options: Vec::new(),
                         },
                     );
                 }
@@ -4247,6 +4965,7 @@ async fn translate_session_update(
     part_counter: &mut u64,
     text_accum: &mut String,
     text_part_id: &mut Option<String>,
+    tool_calls: &mut HashMap<String, ToolCallMeta>,
     directory: &str,
     agent: &str,
     provider_id: &str,
@@ -4364,20 +5083,35 @@ async fn translate_session_update(
             let tool_title = update
                 .get("title")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let part_id = format!("part_{message_id}_{part_counter}");
-            *part_counter += 1;
+                .unwrap_or("unknown")
+                .to_string();
+            let acp_kind = update.get("kind").and_then(Value::as_str);
+            let input = update.get("rawInput").cloned().unwrap_or(json!({}));
+            let canonical = canonical_tool_name(&tool_title, acp_kind, &input, update.get("_meta"));
             let now = now_ms();
+            tool_calls.insert(
+                call_id.to_string(),
+                ToolCallMeta {
+                    canonical_name: canonical.clone(),
+                    title: tool_title.clone(),
+                    input: input.clone(),
+                    start_ms: now,
+                },
+            );
+            // Deterministic per-call part id so the later tool_call_update
+            // event targets the SAME part (the UI merges parts by id; a
+            // different id renders a phantom "Called undefined" duplicate).
+            let part_id = format!("part_tc_{call_id}");
             let part = json!({
                 "id": part_id,
                 "sessionID": session_id,
                 "messageID": message_id,
                 "type": "tool",
                 "callID": call_id,
-                "tool": tool_title,
+                "tool": canonical,
                 "state": {
                     "status": "running",
-                    "input": update.get("rawInput").cloned().unwrap_or(json!({})),
+                    "input": input,
                     "title": tool_title,
                     "metadata": {},
                     "time": {"start": now}
@@ -4407,10 +5141,17 @@ async fn translate_session_update(
                 .get("toolCallId")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let status = update
+            // ACP statuses are `pending | in_progress | completed | failed`.
+            // OpenCode statuses are `pending | running | completed | error`.
+            let acp_status = update
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
+            let oc_status = match acp_status {
+                "in_progress" => "running",
+                "failed" => "error",
+                other => other,
+            };
             let output = update
                 .get("content")
                 .and_then(|v| v.as_array())
@@ -4420,19 +5161,169 @@ async fn translate_session_update(
                         .next()
                 })
                 .unwrap_or("");
+            // claude-agent-acp's "refine" update (the second of three
+            // notifications for a tool call) carries the FULL `rawInput` —
+            // the original `tool_call` event was emitted from
+            // content_block_start before Claude finished streaming the
+            // tool args, so the cached meta has empty input. Whenever an
+            // update carries a non-empty `rawInput` or a richer `title`,
+            // refresh the cached meta so file-event emission and the
+            // completed tool part see the populated values.
+            let new_input = update.get("rawInput").cloned();
+            let new_title = update.get("title").and_then(Value::as_str);
+            let new_meta_field = update.get("_meta");
+            let acp_kind = update.get("kind").and_then(Value::as_str);
+            if let Some(meta) = tool_calls.get_mut(call_id) {
+                let nonempty_input = matches!(
+                    new_input.as_ref(),
+                    Some(v) if !v.is_null()
+                        && v.as_object().map(|o| !o.is_empty()).unwrap_or(true)
+                );
+                if nonempty_input {
+                    meta.input = new_input.clone().unwrap_or(json!({}));
+                }
+                if let Some(t) = new_title {
+                    if !t.is_empty() && t != "unknown" {
+                        meta.title = t.to_string();
+                    }
+                }
+                // Re-derive the canonical name if we now have authoritative
+                // info (_meta.claudeCode.toolName or a populated input).
+                let refined =
+                    canonical_tool_name(&meta.title, acp_kind, &meta.input, new_meta_field);
+                // Only overwrite if we found something better than "other".
+                if refined != "other" {
+                    meta.canonical_name = refined;
+                }
+            }
+
+            let meta = tool_calls.get(call_id).cloned();
+            let tool_title = meta
+                .as_ref()
+                .map(|m| m.title.clone())
+                .or_else(|| new_title.map(ToOwned::to_owned))
+                .unwrap_or_else(|| "tool".to_string());
+            let input = meta
+                .as_ref()
+                .map(|m| m.input.clone())
+                .or_else(|| new_input.clone())
+                .unwrap_or(json!({}));
+            let canonical = meta
+                .as_ref()
+                .map(|m| m.canonical_name.clone())
+                .unwrap_or_else(|| {
+                    canonical_tool_name(&tool_title, acp_kind, &input, new_meta_field)
+                });
+            let start_ms = meta.as_ref().map(|m| m.start_ms).unwrap_or_else(now_ms);
             let now = now_ms();
+            // Build the OpenCode `ToolState` payload for this status. The
+            // SDK rejects updates that omit required fields (input, title,
+            // metadata, time.start) which is why the UI was leaving tools
+            // stuck in "running" — the silent rejection meant the running
+            // state never got replaced.
+            let state_payload = match oc_status {
+                "completed" => json!({
+                    "status": "completed",
+                    "input": input,
+                    "output": output,
+                    "title": tool_title,
+                    "metadata": {},
+                    "time": {"start": start_ms, "end": now},
+                }),
+                "error" => json!({
+                    "status": "error",
+                    "input": input,
+                    "error": output,
+                    "metadata": {},
+                    "time": {"start": start_ms, "end": now},
+                }),
+                "running" => json!({
+                    "status": "running",
+                    "input": input,
+                    "title": tool_title,
+                    "metadata": {},
+                    "time": {"start": start_ms},
+                }),
+                _ => json!({
+                    "status": "pending",
+                    "input": input,
+                    "raw": "",
+                }),
+            };
             let part = json!({
                 "id": format!("part_tc_{call_id}"),
                 "sessionID": session_id,
                 "messageID": message_id,
                 "type": "tool",
                 "callID": call_id,
-                "state": {
-                    "status": status,
-                    "output": output,
-                    "time": {"end": now}
-                }
+                "tool": canonical,
+                "state": state_payload,
             });
+            // Persist terminal updates so a reload reflects the final state.
+            if matches!(oc_status, "completed" | "error") {
+                let env = json!({
+                    "jsonrpc":"2.0",
+                    "method":"_sandboxagent/opencode/message",
+                    "params":{"message":{"info":{"id": message_id},"parts":[part.clone()]}}
+                });
+                if let Err(err) = state.persist_event(session_id, "agent", &env).await {
+                    warn!(?err, "failed to persist ACP tool call update");
+                }
+            }
+
+            // If a write/edit-style tool just succeeded, fan out a
+            // file-watcher event so the UI's tree picks up the new file and
+            // any open viewer reloads its content. The UI's watcher only
+            // refreshes the parent dir for `"add"` / `"unlink"` events —
+            // `"change"` is treated as a no-op for files, so new files
+            // would never appear in the tree without a page reload. The
+            // `"add"` branch refreshes the parent dir, which is also a
+            // no-op for existing files (idempotent), so this covers both
+            // cases. We do this BEFORE removing the meta entry so `input`
+            // still holds the original args.
+            if oc_status == "completed" {
+                if let Some(meta_ref) = tool_calls.get(call_id) {
+                    tracing::info!(
+                        canonical = %meta_ref.canonical_name,
+                        title = %meta_ref.title,
+                        modifies = tool_modifies_file(&meta_ref.canonical_name),
+                        "tool completed"
+                    );
+                    if tool_modifies_file(&meta_ref.canonical_name) {
+                        if let Some(path) = file_path_from_tool_input(&meta_ref.input) {
+                            tracing::info!(
+                                file = %path,
+                                session = %session_id,
+                                directory = %directory,
+                                "emitting file.watcher.updated (event=add)"
+                            );
+                            // Stamp BOTH `sessionID` (so the SDK can route by
+                            // session) AND `directory` (so the /global/event
+                            // wrapper tags the wire event without needing a
+                            // projection lookup). Without a matching wrap
+                            // directory the UI's child store silently drops
+                            // these events.
+                            state.emit_event(json!({
+                                "type": "file.watcher.updated",
+                                "properties": {
+                                    "sessionID": session_id,
+                                    "directory": directory,
+                                    "file": path,
+                                    "event": "add"
+                                }
+                            }));
+                        } else {
+                            tracing::warn!(
+                                input = %meta_ref.input,
+                                "tool modified file but no path found in input"
+                            );
+                        }
+                    }
+                }
+            }
+            if matches!(oc_status, "completed" | "error") {
+                tool_calls.remove(call_id);
+            }
             state.emit_event(json!({
                 "type":"message.part.updated",
                 "properties":{
