@@ -28,6 +28,8 @@ use tokio::sync::{broadcast, Mutex, OnceCell};
 use tokio::time::interval;
 use tracing::warn;
 
+mod pty;
+
 const DEFAULT_REPLAY_MAX_EVENTS: usize = 50;
 const DEFAULT_REPLAY_MAX_CHARS: usize = 12_000;
 const EVENT_LOG_SIZE: usize = 4096;
@@ -374,6 +376,9 @@ struct AdapterState {
     /// Tracks the last user message ID per session so the SSE translation task
     /// can set the correct `parentID` on assistant messages.
     last_user_message_id: Mutex<HashMap<String, String>>,
+    /// Live PTY-backed terminals. Each entry owns its bash child, output
+    /// broadcast, replay buffer, and resize/kill handles. See `pty.rs`.
+    pub(crate) pty: pty::PtyManager,
 }
 
 impl AdapterState {
@@ -484,7 +489,7 @@ impl AdapterState {
         Ok(())
     }
 
-    fn emit_event(&self, mut payload: Value) {
+    pub(crate) fn emit_event(&self, mut payload: Value) {
         let id = self.next_event_id.fetch_add(1, Ordering::Relaxed);
         if let Some(map) = payload.as_object_mut() {
             map.entry("id".to_string())
@@ -532,7 +537,7 @@ impl AdapterState {
         self.event_broadcaster.subscribe()
     }
 
-    fn next_id(&self, prefix: &str) -> String {
+    pub(crate) fn next_id(&self, prefix: &str) -> String {
         let value = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}{value}")
     }
@@ -885,6 +890,7 @@ pub fn build_opencode_router(config: OpenCodeAdapterConfig) -> Result<Router, St
         acp_initialized: Mutex::new(HashMap::new()),
         acp_request_ids: Mutex::new(HashMap::new()),
         last_user_message_id: Mutex::new(HashMap::new()),
+        pty: pty::PtyManager::new(),
     });
 
     let mut router = Router::new()
@@ -948,20 +954,15 @@ pub fn build_opencode_router(config: OpenCodeAdapterConfig) -> Result<Router, St
         .route("/global/upgrade", post(oc_global_upgrade))
         .route("/log", post(oc_log))
         .route("/project/git/init", post(oc_project_git_init))
-        // ---- /pty (terminal) — feature disabled but stubs accepted ----
-        .route("/pty", get(oc_pty_list).post(oc_pty_create))
-        .route("/pty/shells", get(oc_pty_shells))
+        // ---- /pty (terminal) — real PTY-backed terminals via portable-pty ----
+        .route("/pty", get(pty::list).post(pty::create))
+        .route("/pty/shells", get(pty::shells))
         .route(
             "/pty/:ptyID",
-            get(oc_pty_get_disabled)
-                .put(oc_pty_get_disabled)
-                .delete(oc_pty_get_disabled),
+            get(pty::get_one).put(pty::update).delete(pty::delete),
         )
-        // connect-token returns a fake token; connect WS accepts the upgrade
-        // and immediately closes. Together this gives the UI a clean
-        // open→close lifecycle instead of a 404-retry loop.
-        .route("/pty/:ptyID/connect-token", post(oc_pty_connect_token))
-        .route("/pty/:ptyID/connect", get(oc_pty_connect_ws))
+        .route("/pty/:ptyID/connect-token", post(pty::connect_token))
+        .route("/pty/:ptyID/connect", get(pty::connect_ws))
         .route("/tui/control/next", get(oc_tui_next))
         .route("/tui/control/response", post(oc_tui_response))
         .route("/tui/append-prompt", post(oc_tui_append_prompt))
@@ -1738,90 +1739,7 @@ async fn oc_file_status() -> Response {
     (StatusCode::OK, Json(json!([]))).into_response()
 }
 
-// ---- /pty (terminal) stubs ----
-// A real PTY would need a docker-exec-over-WebSocket bridge; out of scope.
-// Return the list endpoints as empty arrays and POST /pty with a structured
-// 400 so the UI shows "Terminal not available" instead of "Not found".
-async fn oc_pty_list() -> Response {
-    (StatusCode::OK, Json(json!([]))).into_response()
-}
-async fn oc_pty_shells() -> Response {
-    (StatusCode::OK, Json(json!([]))).into_response()
-}
-async fn oc_pty_create() -> Response {
-    // Return a well-formed Pty in the "exited" state so the UI accepts the
-    // creation (no error toast) but doesn't try to attach to a real backend.
-    // A 400 here triggers the UI's "Failed to create terminal" toast which
-    // fires on session open and on every plus-button click.
-    let now = now_ms();
-    let id = format!("pty_disabled_{now}");
-    (
-        StatusCode::OK,
-        Json(json!({
-            "id": id,
-            "title": "Terminal (not available on sandbox)",
-            "command": "true",
-            "args": [],
-            "cwd": "/",
-            "status": "exited",
-            "pid": 0,
-        })),
-    )
-        .into_response()
-}
-
-async fn oc_pty_get_disabled() -> Response {
-    // For a fake pty id we created above, report "exited" so any UI poll
-    // doesn't repeatedly hammer with errors.
-    (
-        StatusCode::OK,
-        Json(json!({
-            "id": "pty_disabled",
-            "title": "Terminal (not available on sandbox)",
-            "command": "true",
-            "args": [],
-            "cwd": "/",
-            "status": "exited",
-            "pid": 0,
-        })),
-    )
-        .into_response()
-}
-
-async fn oc_pty_unsupported() -> Response {
-    // For real-flow endpoints (connect-token, connect WS), still NotFound:
-    // the UI shows a transient connection issue but doesn't surface a creation
-    // error. After oc_pty_create returns exited, the UI usually doesn't even
-    // try to connect.
-    not_found("Terminal (pty) feature is not enabled on this sandbox.")
-}
-
-async fn oc_pty_connect_token() -> Response {
-    // Return a fake token so the UI proceeds to open the WS (where we'll
-    // accept the upgrade and immediately close, stopping the retry loop).
-    (
-        StatusCode::OK,
-        Json(json!({"token": "disabled", "expiresAt": now_ms() + 60_000})),
-    )
-        .into_response()
-}
-
-async fn oc_pty_connect_ws(ws: WebSocketUpgrade) -> Response {
-    // Accept the upgrade, then immediately send a courtesy close. The UI
-    // sees a clean open→close lifecycle (instead of "404 endpoint not
-    // found" or a hanging socket) and stops retrying.
-    ws.on_upgrade(|mut socket: WebSocket| async move {
-        let _ = socket
-            .send(axum::extract::ws::Message::Close(Some(
-                axum::extract::ws::CloseFrame {
-                    code: axum::extract::ws::close_code::NORMAL,
-                    reason: "terminal feature not enabled on this sandbox".into(),
-                },
-            )))
-            .await;
-        let _ = socket.close().await;
-    })
-}
+// (PTY handlers moved to pty.rs; stubs deleted)
 
 async fn oc_find() -> Response {
     (StatusCode::OK, Json(json!([]))).into_response()
@@ -4659,7 +4577,7 @@ fn resolve_directory(headers: &HeaderMap, query_directory: Option<&String>) -> S
         .unwrap_or_else(|| "/".to_string())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -5567,7 +5485,7 @@ fn bad_request(message: &str) -> Response {
         .into_response()
 }
 
-fn not_found(message: &str) -> Response {
+pub(crate) fn not_found(message: &str) -> Response {
     (
         StatusCode::NOT_FOUND,
         Json(json!({"errors":[{"message": message}]})),
@@ -5575,7 +5493,7 @@ fn not_found(message: &str) -> Response {
         .into_response()
 }
 
-fn internal_error(message: String) -> Response {
+pub(crate) fn internal_error(message: String) -> Response {
     warn!(?message, "opencode adapter internal error");
     (
         StatusCode::INTERNAL_SERVER_ERROR,

@@ -19,3 +19,6 @@ sandbox-agent-agent-credentials.workspace = true
 sandbox-agent-opencode-server-manager.workspace = true
 reqwest.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "migrate"] }
+# Backs the /pty endpoints. Uses forkpty(3) under the hood so the shell
+# the user gets is a real PTY (curses apps, signals, resize all work).
+portable-pty = "0.8"
