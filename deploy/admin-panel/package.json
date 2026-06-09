@@ -1,0 +1,19 @@
+{
+  "name": "admin-panel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Control plane for the multi-project sandbox VM. Project CRUD via CLI; HTTP API + UI ship in phases 3+.",
+  "scripts": {
+    "server": "node src/server.js",
+    "cli": "node src/cli.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0",
+    "hono": "^4.6.0",
+    "@hono/node-server": "^1.13.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

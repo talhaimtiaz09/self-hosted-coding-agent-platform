@@ -1,0 +1,35 @@
+# Traefik v3 static configuration. Lives at /etc/sandbox-agent/traefik.yml
+# on the VM, bind-mounted read-only into the traefik container.
+#
+# Routes are declared in a separate dynamic config file
+# (/etc/sandbox-agent/traefik-dynamic.yml) which Traefik watches for changes
+# and reloads in-place. Adding a new project = appending a router + service
+# block to that file. Phase 2's admin panel will own that file.
+#
+# We use the file provider instead of the docker provider because Traefik 3.x
+# hardcodes its docker API client to v1.24, which modern docker daemons
+# (v29+, MinAPIVersion 1.40) reject — and the standard socket-proxy fixes
+# (tecnativa/docker-socket-proxy) only filter endpoints, they don't rewrite
+# API versions. File provider sidesteps the whole problem and is sufficient
+# for our shape (~ 1 router per project, low-churn).
+
+entryPoints:
+  web:
+    address: ":80"
+
+providers:
+  file:
+    # Directory mode: every .yml file in here is picked up. Per-project
+    # configs land at /etc/traefik/dynamic/<project>.yml (written by
+    # admin-panel's orchestrator); 00-base.yml carries the shared routes
+    # (admin-ui, default-project ttyd, etc.) and Traefik-level middlewares.
+    directory: /etc/traefik/dynamic
+    watch: true
+
+api:
+  dashboard: false
+
+log:
+  level: INFO
+
+accessLog: {}

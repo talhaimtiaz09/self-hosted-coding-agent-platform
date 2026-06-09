@@ -1,0 +1,19 @@
+[Unit]
+Description=Sandbox Agent stack (docker compose)
+Documentation=https://github.com/talhaimtiaz09/self-hosted-coding-agent-platform
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/etc/sandbox-agent
+ExecStartPre=/usr/bin/docker compose -f /etc/sandbox-agent/docker-compose.yml down --remove-orphans
+ExecStart=/usr/bin/docker compose -f /etc/sandbox-agent/docker-compose.yml up -d
+ExecStop=/usr/bin/docker compose -f /etc/sandbox-agent/docker-compose.yml down
+TimeoutStartSec=120s
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=multi-user.target

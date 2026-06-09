@@ -1,0 +1,61 @@
+# Per-project Traefik dynamic config. Rendered by admin-panel and dropped
+# into /etc/sandbox-agent/traefik-dynamic/<project>.yml — Traefik watches
+# the directory and reloads in-place when files appear/disappear.
+#
+# Placeholders:
+#   __PROJECT_ID__         — slug, e.g. acme.
+#   __PROJECT_HOSTNAME__   — the project's public sandbox hostname, e.g.
+#                            sandbox.acme.example.com. Cloudflare DNS A
+#                            record must point this at the VM.
+
+http:
+  routers:
+    # ---- sandbox API for this project (public via Cloudflare) ----------
+    sandbox-__PROJECT_ID__:
+      rule: "Host(`__PROJECT_HOSTNAME__`)"
+      entryPoints: [web]
+      service: sandbox-__PROJECT_ID__
+      # Gated by membership via forward-auth -> admin-panel.
+      middlewares: [project-auth@file]
+
+    # ---- opencode UI for this project (public via Cloudflare) ----------
+    # Hostname convention: opencode.<sandbox-hostname-tail>. e.g. for
+    # sandbox.acme.example.com this becomes opencode.acme.example.com.
+    opencode-__PROJECT_ID__:
+      rule: "Host(`__OPENCODE_HOSTNAME__`)"
+      entryPoints: [web]
+      service: opencode-__PROJECT_ID__
+      middlewares: [project-auth@file]
+
+    # ---- ttyd terminal for this project (under admin host, member-gated)
+    ttyd-__PROJECT_ID__:
+      rule: "Host(`agent.example.com`) && PathPrefix(`/admin/terminal/__PROJECT_ID__`)"
+      entryPoints: [web]
+      service: ttyd-__PROJECT_ID__
+      middlewares: [ttyd-portal-auth@file, ttyd-strip-__PROJECT_ID__]
+      priority: 250
+
+  services:
+    sandbox-__PROJECT_ID__:
+      loadBalancer:
+        servers:
+          - url: "http://sandbox-agent-__PROJECT_ID__:2468"
+
+    opencode-__PROJECT_ID__:
+      loadBalancer:
+        # nginx-opencode-<id> sits between Traefik and opencode-web-<id> to
+        # strip the upstream CSP and inject a bootstrap script that pre-seeds
+        # this project's sandbox URL into the browser's localStorage.
+        servers:
+          - url: "http://nginx-opencode-__PROJECT_ID__:80"
+
+    ttyd-__PROJECT_ID__:
+      loadBalancer:
+        servers:
+          - url: "http://claude-creds-__PROJECT_ID__:7681"
+
+  middlewares:
+    ttyd-strip-__PROJECT_ID__:
+      replacePathRegex:
+        regex: "^/admin/terminal/__PROJECT_ID__/?(.*)$"
+        replacement: "/$1"

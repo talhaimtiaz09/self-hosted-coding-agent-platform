@@ -1,0 +1,47 @@
+# Base Traefik routes — per-VM, not per-project. Each per-project file
+# (<project>.yml in this same directory) adds its own routers/services on
+# top.
+#
+# Admin lives at agent.example.com. Per-project URLs share the same
+# parent (sandbox-<id>.example.com, opencode-<id>.example.com) so
+# the session cookie (Domain=example.com) spans them for SSO via
+# forward-auth.
+
+http:
+  routers:
+    # admin-panel: login, dashboard, portal, project CRUD, forward-auth
+    # callbacks. ttyd routes for individual projects sit under the same
+    # host at /admin/terminal/<id>/ and are defined in <project>.yml with
+    # a longer rule (so they win on path).
+    admin-panel:
+      rule: "Host(`agent.example.com`)"
+      entryPoints: [web]
+      service: admin-panel
+      priority: 100
+
+  services:
+    admin-panel:
+      loadBalancer:
+        servers:
+          - url: "http://admin-panel:8001"
+
+  middlewares:
+    # forward-auth for project hosts (sandbox-<proj>.*, opencode-<proj>.*).
+    # admin-panel looks up the project by X-Forwarded-Host and checks the
+    # session against project_members.
+    project-auth:
+      forwardAuth:
+        address: "http://admin-panel:8001/admin/api/forward-auth"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - X-Forwarded-User
+
+    # forward-auth for ttyd routes on the admin host. admin-panel parses
+    # the project id out of the URL (X-Forwarded-Uri = /admin/terminal/<id>/...)
+    # and gates by membership (admins always pass).
+    ttyd-portal-auth:
+      forwardAuth:
+        address: "http://admin-panel:8001/admin/api/forward-auth-portal"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - X-Forwarded-User

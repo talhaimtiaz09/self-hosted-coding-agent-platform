@@ -1,0 +1,88 @@
+services:
+  # Per-VM image built once so per-project compose stacks (rendered from
+  # deploy/projects/compose.template.yml by admin-panel) can reference the
+  # tag without rebuilding. The image itself is the stock CSP-stripping
+  # opencode-web; per-project nginx-opencode-<id> sidecars front it with
+  # the per-project bootstrap script.
+  opencode-web-image:
+    build: ./opencode-web
+    image: self-hosted-coding-agent-platform-opencode-web:latest
+    container_name: opencode-web-image
+    # Build-only — exit immediately so no resources are held. The image
+    # tag persists for per-project stacks to use.
+    entrypoint: ["true"]
+    restart: "no"
+
+  # Control plane: project CRUD, user management, forward-auth. Uses the
+  # docker socket to drive per-project compose stacks, and writes Traefik
+  # dynamic configs into /etc/sandbox-agent/traefik-dynamic/ which Traefik
+  # watches.
+  admin-panel:
+    build: ./admin-panel
+    container_name: admin-panel
+    restart: unless-stopped
+    expose:
+      - "8001"
+    environment:
+      ADMIN_DB_PATH: /etc/sandbox-agent/admin/admin.db
+      CFG_DIR: /etc/sandbox-agent
+      PROJECTS_DATA_DIR: /var/sandbox/projects
+      IMAGE_TAG: self-hosted-coding-agent-platform:latest
+      # Bootstrap admin user — created on first boot if no users exist yet.
+      # Source: /etc/sandbox-agent/.env (rewritten by deploy.sh from
+      # .env.deploy on every deploy).
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      ADMIN_EMAIL: "${ADMIN_EMAIL:-}"
+      # Parent domain for session cookies. Set to the parent shared by the
+      # admin host AND every project host so forward-auth can read the same
+      # session cookie across them (e.g. example.com covers
+      # agent.example.com + sandbox-acme.example.com).
+      ADMIN_COOKIE_DOMAIN: "${ADMIN_COOKIE_DOMAIN:-}"
+      # Public URL of the admin panel, used by forward-auth to build
+      # absolute login redirects (the browser can't follow a redirect to
+      # the internal docker service name).
+      ADMIN_PUBLIC_URL: "${ADMIN_PUBLIC_URL:-https://agent.example.com}"
+      # Default Cloudflare zone the New Project form suggests. Typing the
+      # project id auto-fills `sandbox-<id>.<zone>` into the hostname field.
+      DEFAULT_PROJECT_ZONE: "${DEFAULT_PROJECT_ZONE:-}"
+    volumes:
+      # RW because we render compose files, mutate Traefik configs, and
+      # create per-project state/repos dirs.
+      - /etc/sandbox-agent:/etc/sandbox-agent
+      - /var/sandbox/projects:/var/sandbox/projects
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      # default = same network as Traefik (so it can call forward-auth).
+      # sandbox-edge = per-project nginx-opencode containers also live here;
+      # they proxy /_claude_status to admin-panel for the in-opencode banner.
+      - default
+      - sandbox-edge
+
+  # Edge router. Listens on host :80 and dispatches by Host header to the
+  # right upstream service. Routes live in /etc/sandbox-agent/traefik-dynamic/
+  # which Traefik watches — admin-panel drops one file per project there,
+  # and the orchestrator nudges Traefik to reload.
+  traefik:
+    image: traefik:v3.5
+    container_name: traefik
+    restart: unless-stopped
+    command:
+      - "--configfile=/etc/traefik/traefik.yml"
+    ports:
+      - "0.0.0.0:80:80"
+    volumes:
+      - /etc/sandbox-agent/traefik.yml:/etc/traefik/traefik.yml:ro
+      - /etc/sandbox-agent/traefik-dynamic:/etc/traefik/dynamic:ro
+    networks:
+      # default = main compose network (admin-panel lives here).
+      # sandbox-edge = shared external network that per-project compose
+      # stacks also join, so Traefik can reach them by container name.
+      - default
+      - sandbox-edge
+    depends_on:
+      - admin-panel
+
+networks:
+  sandbox-edge:
+    external: true

@@ -1,0 +1,89 @@
+# Per-project compose stack. Rendered by admin-panel for each project.
+#
+# Placeholders (substituted by admin-panel's orchestrator before `docker
+# compose up -d`):
+#   __PROJECT_ID__        — slug, e.g. acme. Must match ^[a-z0-9-]+$.
+#   __PROJECT_STATE_DIR__ — host path, e.g. /var/sandbox/projects/acme/state
+#   __PROJECT_REPOS_DIR__ — host path, e.g. /var/sandbox/projects/acme/repos
+#   __IMAGE_TAG__         — sandbox-agent image, e.g. self-hosted-coding-agent-platform:latest
+#
+# The stack joins the shared `sandbox-edge` network so Traefik can reach
+# every project's containers by name without a single huge compose.
+
+services:
+  sandbox:
+    image: __IMAGE_TAG__
+    container_name: sandbox-agent-__PROJECT_ID__
+    restart: unless-stopped
+    expose:
+      - "2468"
+    volumes:
+      - __PROJECT_STATE_DIR__:/data
+      - __PROJECT_REPOS_DIR__:/data/projects
+    environment:
+      HOME: /data
+      OPENCODE_COMPAT_STATE: /data/state
+      RUST_LOG: sandbox_agent=info,sandbox_agent_opencode_adapter=info,warn
+      SANDBOX_AGENT_LOG_STDOUT: "1"
+    env_file:
+      - /etc/sandbox-agent/env
+    networks:
+      - sandbox-edge
+
+  claude:
+    image: __IMAGE_TAG__
+    container_name: claude-creds-__PROJECT_ID__
+    restart: unless-stopped
+    expose:
+      - "7681"
+    volumes:
+      - __PROJECT_STATE_DIR__:/data
+      - __PROJECT_REPOS_DIR__:/data/projects
+    environment:
+      HOME: /data
+      TERM: xterm-256color
+    entrypoint:
+      - /usr/local/bin/ttyd
+      - --port=7681
+      - --writable
+      - -t
+      - titleFixed=self-hosted Sandbox · __PROJECT_ID__ · Claude
+      - -t
+      - disableLeaveAlert=true
+      - -t
+      - fontSize=10
+      - -t
+      - letterSpacing=-0.5
+      - /home/sandbox/.local/share/sandbox-agent/bin/claude
+    networks:
+      - sandbox-edge
+
+  opencode-web:
+    image: self-hosted-coding-agent-platform-opencode-web:latest
+    container_name: opencode-web-__PROJECT_ID__
+    restart: unless-stopped
+    expose:
+      - "4096"
+    networks:
+      - sandbox-edge
+
+  # Per-project CSP-strip + bootstrap-script-inject sidecar for opencode-web.
+  # Traefik points opencode.<project>.* at this container; this rewrites the
+  # CSP and pre-seeds localStorage so the opencode UI auto-connects to the
+  # project's sandbox API on first load.
+  nginx-opencode:
+    image: nginx:alpine
+    container_name: nginx-opencode-__PROJECT_ID__
+    restart: unless-stopped
+    expose:
+      - "80"
+    volumes:
+      - __PROJECT_CFG_DIR__/nginx-opencode.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - opencode-web
+    networks:
+      - sandbox-edge
+
+networks:
+  sandbox-edge:
+    external: true
