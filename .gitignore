@@ -23,6 +23,8 @@ coverage/
 .env
 .env.local
 .env.*
+!.env.example
+!deploy/.env.deploy.example
 
 # IDE
 .idea/
@@ -47,10 +49,16 @@ Cargo.lock
 .agents/
 .claude/
 .opencode/
+.mcp.json
+auth.json
+credentials.json
+*.credentials.json
 
 # Example temp files
 .tmp-upload/
 *.db
+*.sqlite
+*.sqlite3
 .foundry/
 
 # CLI binaries (downloaded during npm publish)
@@ -63,3 +71,9 @@ foundry/packages/desktop/src-tauri/sidecars/
 
 # Deploy secrets (sandbox-agent fork)
 deploy/.env.deploy
+
+# Local archives and generated deployment renders
+*.tar
+*.tar.gz
+deploy/architecture/*.png
+deploy/architecture/*.svg

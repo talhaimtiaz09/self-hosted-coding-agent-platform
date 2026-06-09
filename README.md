@@ -1,49 +1,105 @@
-# Self-hosted Coding Agent
+# Self-Hosted Coding Agent Platform
 
-A tailored fork of [rivet-dev/sandbox-agent](https://github.com/rivet-dev/sandbox-agent) for self-hosted's internal self-hosted coding-agent setup.
+A self-hosted AI coding-agent platform built around `sandbox-agent`, an OpenCode-compatible web frontend, a Claude Code-compatible backend path, per-project sandboxes, reverse proxy routing, persistent sessions, and shareable developer access.
 
-Runs an OpenCode-compatible HTTP server backed by Claude Code (or any supported agent), with patches that fix the upstream OpenCode-compat layer so the official OpenCode web UI and TUI work end-to-end against this server.
+This repository is prepared as a public-safe portfolio version of a production-style platform prototype. It preserves the useful architecture and implementation patterns while removing private infrastructure, company branding, credentials, and deployment-specific hostnames.
 
-## What's different from upstream
+## Why It Exists
 
-OpenCode-compat adapter fixes (`server/packages/opencode-adapter/`):
+AI coding tools are usually personal and local. This project explores a team-ready model where each project gets an isolated workspace, persistent agent sessions, browser access through OpenCode, and a controlled authentication boundary for developers who bring their own provider credentials.
 
-- `/global/event` now wraps each event as `{ directory, payload }` as the v2 SDK expects (upstream emitted the raw event, breaking the live stream).
-- Events are tagged with the *session's* directory, not the requesting client's directory, so the web UI's per-project bucket actually receives them.
-- `emit_event` auto-stamps a top-level `id` and propagates `sessionID` into properties.
-- `x-opencode-directory` header is percent-decoded before use (upstream stored the encoded form, which broke per-directory routing).
-- Stub routes for `GET /vcs/diff` and `PATCH /project/:id` (404s the web UI was hitting).
-- `prompt_async` returns `204` immediately instead of blocking on the agent turn, so the UI's submit flow doesn't hang.
+## Architecture Overview
 
-Server CLI (`server/packages/sandbox-agent/src/cli.rs`):
+```text
+Developer browser
+  |
+  | HTTPS
+  v
+Reverse proxy / Traefik
+  |-- admin.example.com              -> admin-panel
+  |-- sandbox-<project>.example.com  -> sandbox-agent API
+  |-- opencode-<project>.example.com -> OpenCode web UI
 
-- On startup, the server auto-discovers credentials (`~/.claude/.credentials.json`, env vars) and injects them into its own env so spawned agent processes inherit Claude Code OAuth without manual export.
+Per project:
+  /var/sandbox/projects/<id>/state -> sessions, provider auth state, metadata
+  /var/sandbox/projects/<id>/repos -> checked-out project repositories
+  sandbox-agent-<id>               -> agent API, OpenCode compatibility layer
+  opencode-web-<id>                -> browser coding interface
+  provider-login-<id>              -> optional interactive provider login helper
+```
 
-Branding: the agent exposed by the server identifies itself as **"Self-hosted Coding Agent"** in the OpenCode UI.
+See [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/setup.md](docs/setup.md) for the deeper walkthrough.
 
-## Layout
+## Tech Stack
 
-- `server/packages/sandbox-agent` — main binary
-- `server/packages/opencode-adapter` — OpenCode-compat HTTP layer mounted at `/opencode/*`
-- `deploy/` — Docker-based deploy scripts targeting a LAN VM (build on laptop → docker save → scp → systemd-managed `docker run`)
+- Rust / Axum services for the sandbox-agent runtime.
+- TypeScript packages and SDKs for client integrations.
+- OpenCode-compatible HTTP routes and event streaming.
+- Docker Compose for local and VM-based deployment.
+- Traefik for host-based routing and forward-auth integration.
+- SQLite-backed admin/project/session metadata.
+- Optional provider integrations through environment variables or per-user auth flows.
 
-## Deploy
+## Features
 
-See [deploy/README.md](deploy/README.md) for the full walkthrough. Short version, from the repo root:
+- OpenCode web compatibility for browser-based coding sessions.
+- Claude Code-compatible backend path for agent process orchestration.
+- Per-project sandbox state and repository mounts.
+- Persistent sessions and resumable project workspaces.
+- Admin panel for project/user access management.
+- Reverse-proxy routing for admin, sandbox API, and OpenCode UI hosts.
+- BYO credential model for Anthropic/OpenAI-compatible providers.
+- Docker-based deployment flow suitable for a single VM or homelab.
+
+## Credential Model
+
+This public version assumes a bring-your-own-credentials model:
+
+- Users provide their own provider credentials or API keys.
+- API keys should be stored as masked CI/host secrets or injected at runtime.
+- Provider OAuth/session files, when used, should be scoped per user or per project.
+- Do not share a personal subscription account across multiple users.
+- Do not commit `.env`, auth files, OAuth session files, tunnel configs, or provider tokens.
+
+## Local / Self-Hosted Flow
 
 ```bash
+cp .env.example .env
 cp deploy/.env.deploy.example deploy/.env.deploy
-# fill in VM_HOST, VM_USER, SSH_KEY_AUTH
-PROVIDER_CREDENTIALS=1 ./deploy/deploy.sh
+
+# Fill in VM_HOST, VM_USER, ADMIN_PUBLIC_URL, and domain settings.
+# Use SSH keys for VM access.
+
+./deploy/deploy.sh
 ```
 
-Then on the VM, once:
+For local development, use the package-specific commands in the upstream server/frontend packages. For a VM deployment, see [docs/setup.md](docs/setup.md).
 
-```bash
-./deploy/setup-vm.sh
-sudo systemctl start sandbox-agent
-```
+## Security Limitations
 
-## License
+This is a portfolio-ready platform prototype, not a turnkey secure multi-tenant SaaS:
 
-Apache-2.0, inherited from upstream.
+- Sandboxes still run with meaningful access to mounted project files.
+- Docker socket access in the admin/control plane is powerful and must be protected.
+- Provider credentials are bearer-equivalent secrets.
+- Browser-accessible terminals must be protected by authentication and network controls.
+- Reverse-proxy and DNS rules must be reviewed before exposing anything publicly.
+
+Read [SECURITY.md](SECURITY.md) before deploying.
+
+## Roadmap
+
+- Harden project isolation and least-privilege container permissions.
+- Replace any remaining broad Docker socket usage with a narrower control API.
+- Add first-class per-user provider credential storage.
+- Add audit logs for project access, session starts, and credential events.
+- Add automated public secret scanning in CI.
+- Package a minimal local demo profile.
+
+## Portfolio Value
+
+This repo demonstrates platform engineering work across agent orchestration, browser IDE integration, reverse proxy design, persistent developer workspaces, credential-boundary design, Docker-based operations, and public-release sanitization.
+
+## Attribution
+
+This project is derived from the Apache-2.0 licensed [`rivet-dev/sandbox-agent`](https://github.com/rivet-dev/sandbox-agent) ecosystem with additional deployment, OpenCode compatibility, and self-hosting work. See [LICENSE](LICENSE).
